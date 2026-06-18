@@ -1,6 +1,7 @@
 const crypto = require("crypto");
 const https = require("https");
 const config = require("../config");
+const { normalizeAndHashMetaPii, PII_DATA_TYPE } = require("./metaParameterBuilder");
 
 const META_EVENT_NAME_MAP = {
   page_view: "PageView",
@@ -90,23 +91,192 @@ function sha256(value) {
   return crypto.createHash("sha256").update(String(value || "")).digest("hex");
 }
 
-function buildMetaUserData(trackingEvent) {
+const META_COOKIE_PATTERN = /^fb\.\d+\.\d{10,13}\.\S+$/;
+const FBCLID_PATTERN = /^\S+$/;
+const META_CLICK_ID_MAX_LENGTH = 4000;
+
+function normalizeMetaCookie(value) {
+  const text = cleanString(value);
+  if (!text || !META_COOKIE_PATTERN.test(text)) {
+    return undefined;
+  }
+  return text;
+}
+
+function normalizeFbclid(value) {
+  const text = cleanString(value);
+  if (
+    !text ||
+    text.length > META_CLICK_ID_MAX_LENGTH ||
+    text.startsWith("fb.") ||
+    !FBCLID_PATTERN.test(text)
+  ) {
+    return undefined;
+  }
+  return text;
+}
+
+function toTimestampMs(value) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return undefined;
+  }
+  return Math.round(parsed > 1_000_000_000_000 ? parsed : parsed * 1000);
+}
+
+function resolveMetaFbc(trackingEvent) {
+  const client = trackingEvent.client || {};
+  const existing = normalizeMetaCookie(client.fbc);
+  if (existing) {
+    return existing;
+  }
+
+  const fbclid = normalizeFbclid(trackingEvent.attribution && trackingEvent.attribution.fbclid);
+  if (!fbclid) {
+    return undefined;
+  }
+
+  const createdAtMs =
+    toTimestampMs(client.session_started_at) || toTimestampMs(trackingEvent.event_time) || Date.now();
+  return `fb.1.${createdAtMs}.${fbclid}`;
+}
+
+function toFiniteNumber(value) {
+  if (value === null || value === undefined || value === "") {
+    return undefined;
+  }
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function normalizeAmount(value) {
+  const parsed = toFiniteNumber(value);
+  if (parsed === undefined) {
+    return undefined;
+  }
+  return Number(parsed.toFixed(2));
+}
+
+function normalizeCurrency(value) {
+  const text = cleanString(value);
+  if (!text) {
+    return undefined;
+  }
+  const currency = text.toUpperCase();
+  return /^[A-Z]{3}$/.test(currency) ? currency : undefined;
+}
+
+function normalizeQuantity(value) {
+  const parsed = toFiniteNumber(value);
+  if (parsed === undefined || parsed <= 0) {
+    return 1;
+  }
+  return parsed;
+}
+
+function normalizeCommerceItem(item = {}) {
+  const itemId = cleanString(item.item_id || item.id);
+  const itemName = cleanString(item.item_name || item.name);
+  const itemCategory = cleanString(item.item_category || item.category);
+  const rawPrice = item.price !== undefined && item.price !== null ? item.price : item.item_price;
+  const price = normalizeAmount(rawPrice);
+
+  if (!itemId && !itemName && !itemCategory && price === undefined) {
+    return undefined;
+  }
+
+  return {
+    item_id: itemId,
+    item_name: itemName,
+    item_category: itemCategory,
+    price,
+    quantity: normalizeQuantity(item.quantity),
+  };
+}
+
+function buildFallbackCommerceItem(commerce, metadata) {
+  return normalizeCommerceItem({
+    item_id: commerce.item_id || commerce.course_id || metadata.content_id,
+    item_name: commerce.item_name || metadata.content_name,
+    item_category: commerce.item_category || metadata.content_category,
+    price: commerce.value,
+    quantity: commerce.quantity,
+  });
+}
+
+function resolveCommerceValue(commerce, items) {
+  const value = normalizeAmount(commerce.value);
+  if (value !== undefined) {
+    return value;
+  }
+
+  const valueCents = toFiniteNumber(commerce.value_cents);
+  if (valueCents !== undefined) {
+    return normalizeAmount(valueCents / 100);
+  }
+
+  const itemTotal = items.reduce((total, item) => {
+    if (item.price === undefined) {
+      return total;
+    }
+    return total + item.price * normalizeQuantity(item.quantity);
+  }, 0);
+
+  return itemTotal > 0 ? normalizeAmount(itemTotal) : undefined;
+}
+
+function buildNormalizedCommerce(trackingEvent) {
+  const commerce = trackingEvent.commerce || {};
+  const metadata = trackingEvent.metadata || {};
+  const items = (Array.isArray(commerce.items) ? commerce.items : [])
+    .map((item) => normalizeCommerceItem(item))
+    .filter(Boolean);
+
+  if (items.length === 0) {
+    const fallbackItem = buildFallbackCommerceItem(commerce, metadata);
+    if (fallbackItem) {
+      items.push(fallbackItem);
+    }
+  }
+
+  const value = resolveCommerceValue(commerce, items);
+  if (items.length === 1 && items[0].price === undefined && value !== undefined) {
+    items[0].price = value;
+  }
+
+  return {
+    currency: normalizeCurrency(commerce.currency),
+    value,
+    items,
+  };
+}
+
+function buildMetaUserData(trackingEvent, metaParameterData = {}) {
   const userData = {};
   const email = normalizeEmail(trackingEvent.user && trackingEvent.user.email);
-  if (email) {
-    userData.em = [sha256(email)];
+  const hashedEmail = normalizeAndHashMetaPii(email, PII_DATA_TYPE.EMAIL) || (email ? sha256(email) : undefined);
+  if (hashedEmail) {
+    userData.em = [hashedEmail];
   }
-  if (trackingEvent.client && trackingEvent.client.ip_address) {
-    userData.client_ip_address = trackingEvent.client.ip_address;
+  const hashedPhone = normalizeAndHashMetaPii(trackingEvent.user && trackingEvent.user.phone, PII_DATA_TYPE.PHONE);
+  if (hashedPhone) {
+    userData.ph = [hashedPhone];
+  }
+  const clientIpAddress = cleanString(metaParameterData.client_ip_address) || (trackingEvent.client && trackingEvent.client.ip_address);
+  if (clientIpAddress) {
+    userData.client_ip_address = clientIpAddress;
   }
   if (trackingEvent.client && trackingEvent.client.user_agent) {
     userData.client_user_agent = trackingEvent.client.user_agent;
   }
-  if (trackingEvent.client && trackingEvent.client.fbp) {
-    userData.fbp = trackingEvent.client.fbp;
+  const fbp =
+    normalizeMetaCookie(metaParameterData.fbp) || normalizeMetaCookie(trackingEvent.client && trackingEvent.client.fbp);
+  if (fbp) {
+    userData.fbp = fbp;
   }
-  if (trackingEvent.client && trackingEvent.client.fbc) {
-    userData.fbc = trackingEvent.client.fbc;
+  const fbc = normalizeMetaCookie(metaParameterData.fbc) || resolveMetaFbc(trackingEvent);
+  if (fbc) {
+    userData.fbc = fbc;
   }
   return userData;
 }
@@ -117,30 +287,36 @@ function buildMetaCustomData(trackingEvent) {
   }
 
   const commerce = trackingEvent.commerce || {};
+  const normalizedCommerce = buildNormalizedCommerce(trackingEvent);
   const metadata = trackingEvent.metadata || {};
   const isProductIntentEvent =
-    trackingEvent.event_name === "view_content" || isBlastgroupCourseCheckoutCta(trackingEvent);
-  const items = Array.isArray(commerce.items) ? commerce.items : [];
+    ["view_content", "begin_checkout", "add_payment_info", "purchase"].includes(trackingEvent.event_name) ||
+    isBlastgroupCourseCheckoutCta(trackingEvent);
+  const items = normalizedCommerce.items;
   const primaryItem = items[0] || {};
   const contentId = metadata.content_id;
+  const contentIds = items
+    .map((item) => item.item_id)
+    .filter(Boolean)
+    .concat(contentId ? [contentId] : []);
   const customData = {
-    currency: commerce.currency,
-    value: commerce.value,
+    currency: normalizedCommerce.currency,
+    value: normalizedCommerce.value,
     order_id: commerce.transaction_id,
     content_name: commerce.item_name || primaryItem.item_name || metadata.content_name,
-    content_ids:
-      items
-        .map((item) => item.item_id)
-        .filter(Boolean)
-        .concat(contentId ? [contentId] : []),
+    content_ids: [...new Set(contentIds)],
     content_category: metadata.content_category,
     content_type: isProductIntentEvent ? "product" : undefined,
     num_items: items.reduce((acc, item) => acc + (Number(item.quantity) || 0), 0) || undefined,
-    contents: items.map((item) => ({
-      id: item.item_id,
-      quantity: Number(item.quantity) || 1,
-      item_price: Number.isFinite(item.price) ? item.price : undefined,
-    })),
+    contents: items.map((item) =>
+      Object.fromEntries(
+        Object.entries({
+          id: item.item_id,
+          quantity: Number(item.quantity) || 1,
+          item_price: item.price,
+        }).filter(([, value]) => value !== undefined && value !== null && value !== "")
+      )
+    ),
     coupon: commerce.coupon || metadata.coupon,
     page_type: metadata.page_type,
     cta_text: metadata.cta_text,
@@ -160,19 +336,23 @@ function buildMetaCustomData(trackingEvent) {
   );
 }
 
-function buildMetaPayload(trackingEvent) {
+function buildMetaPayload(trackingEvent, metaParameterData = {}) {
   const metaEventName = resolveMetaEventName(trackingEvent);
+  const eventSourceUrl =
+    cleanString(metaParameterData.event_source_url) || (trackingEvent.client && trackingEvent.client.page_location);
+  const referrerUrl = cleanString(metaParameterData.referrer_url);
   return {
     data: [
-      {
+      Object.fromEntries(Object.entries({
         event_name: metaEventName,
         event_time: Math.round(Number(trackingEvent.event_time)),
         event_id: trackingEvent.event_id,
         action_source: "website",
-        event_source_url: trackingEvent.client && trackingEvent.client.page_location,
-        user_data: buildMetaUserData(trackingEvent),
+        event_source_url: eventSourceUrl,
+        referrer_url: referrerUrl,
+        user_data: buildMetaUserData(trackingEvent, metaParameterData),
         custom_data: buildMetaCustomData(trackingEvent),
-      },
+      }).filter(([, value]) => value !== undefined && value !== null && value !== "")),
     ],
     ...(config.metaTestEventCode ? { test_event_code: config.metaTestEventCode } : {}),
   };
@@ -229,6 +409,7 @@ function buildCampaignDetailsParams(trackingEvent) {
 
 function buildGa4EventParams(trackingEvent) {
   const commerce = trackingEvent.commerce || {};
+  const normalizedCommerce = buildNormalizedCommerce(trackingEvent);
   const attribution = trackingEvent.attribution || {};
   const metadata = trackingEvent.metadata || {};
   const identity = getGa4Identity(trackingEvent);
@@ -237,15 +418,15 @@ function buildGa4EventParams(trackingEvent) {
     session_id: identity.sessionId,
     session_started_at: client.session_started_at,
     engagement_time_msec: 1,
-    currency: commerce.currency,
-    value: commerce.value,
+    currency: normalizedCommerce.currency,
+    value: normalizedCommerce.value,
     coupon: commerce.coupon,
     transaction_id: commerce.transaction_id,
     checkout_intent_id: commerce.checkout_intent_id,
     stripe_checkout_session_id: commerce.stripe_checkout_session_id,
     installment_count: commerce.installment_count,
-    items: Array.isArray(commerce.items)
-      ? commerce.items.map((item) => ({
+    items: normalizedCommerce.items.length
+      ? normalizedCommerce.items.map((item) => ({
           item_id: item.item_id,
           item_name: item.item_name,
           item_category: item.item_category,
@@ -399,7 +580,7 @@ function postJson(urlString, body, headers = {}, timeoutMs = 5000) {
   });
 }
 
-async function sendMetaEvent(trackingEvent) {
+async function sendMetaEvent(trackingEvent, metaParameterData = {}) {
   if (!config.metaPixelId || !config.metaAccessToken) {
     return { status: "skipped", reason: "meta_not_configured" };
   }
@@ -408,7 +589,7 @@ async function sendMetaEvent(trackingEvent) {
     return { status: "skipped", reason: "meta_event_not_mapped" };
   }
 
-  const payload = buildMetaPayload(trackingEvent);
+  const payload = buildMetaPayload(trackingEvent, metaParameterData);
   const url = `https://graph.facebook.com/v22.0/${encodeURIComponent(config.metaPixelId)}/events?access_token=${encodeURIComponent(config.metaAccessToken)}`;
   const response = await postJson(url, payload, {}, config.trackingDispatchTimeoutMs);
   return {
@@ -443,9 +624,10 @@ async function sendGa4Event(trackingEvent) {
   };
 }
 
-async function dispatchTrackingEvent(trackingEvent) {
+async function dispatchTrackingEvent(trackingEvent, options = {}) {
+  const metaParameterData = options.metaParameterData || {};
   const [metaResult, ga4Result] = await Promise.all([
-    sendMetaEvent(trackingEvent),
+    sendMetaEvent(trackingEvent, metaParameterData),
     sendGa4Event(trackingEvent),
   ]);
 
@@ -466,6 +648,7 @@ module.exports = {
     buildCampaignDetailsParams,
     buildGa4EventParams,
     buildGa4Payload,
+    buildMetaPayload,
     getGa4SkipReason,
     getGa4Identity,
   },
