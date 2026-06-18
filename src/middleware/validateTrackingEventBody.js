@@ -67,6 +67,8 @@ function sanitizeItems(items) {
   return sanitized.length > 0 ? sanitized : undefined;
 }
 
+const META_CLICK_ID_MAX_LENGTH = 4000;
+
 function validateTrackingEventBody(req, res, next) {
   const body = req.body;
   const errors = [];
@@ -106,8 +108,8 @@ function validateTrackingEventBody(req, res, next) {
     session_started_at: "number",
     landing_page_location: 2000,
     landing_referrer: 2000,
-    fbp: 255,
-    fbc: 255,
+    fbp: META_CLICK_ID_MAX_LENGTH,
+    fbc: META_CLICK_ID_MAX_LENGTH,
   });
 
   const attribution = sanitizeObject(body.attribution, {
@@ -120,11 +122,12 @@ function validateTrackingEventBody(req, res, next) {
     gclid: 255,
     gbraid: 255,
     wbraid: 255,
-    fbclid: 255,
+    fbclid: META_CLICK_ID_MAX_LENGTH,
   });
 
   const user = sanitizeObject(body.user, {
     email: 254,
+    phone: 80,
   });
 
   const commerce = sanitizeObject(body.commerce, {
@@ -136,6 +139,7 @@ function validateTrackingEventBody(req, res, next) {
     installment_count: "number",
     item_id: 120,
     item_name: 255,
+    item_category: 120,
     checkout_intent_id: 120,
     stripe_checkout_session_id: 255,
     transaction_id: 255,

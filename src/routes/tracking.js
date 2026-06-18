@@ -6,6 +6,7 @@ const requireTrackingToken = require("../middleware/requireTrackingToken");
 const validateTrackingEventBody = require("../middleware/validateTrackingEventBody");
 const { dispatchTrackingEvent } = require("../lib/trackingDispatch");
 const { getTrackingResult, setTrackingResult } = require("../lib/trackingIdempotencyStore");
+const { appendMetaParameterCookies, buildMetaParameterData } = require("../lib/metaParameterBuilder");
 
 const router = express.Router();
 const jsonParser = express.json({ limit: `${config.maxBodyMb}mb`, strict: true });
@@ -24,6 +25,9 @@ router.post(
   (req, res, next) => {
     Promise.resolve()
       .then(async () => {
+        const metaParameterData = buildMetaParameterData(req.trackingEvent, req);
+        appendMetaParameterCookies(res, metaParameterData.cookies_to_set, req);
+
         const cached = getTrackingResult(req.trackingEvent.idempotency_key);
         if (cached) {
           res.status(200).json({
@@ -33,7 +37,7 @@ router.post(
           return;
         }
 
-        const dispatchResult = await dispatchTrackingEvent(req.trackingEvent);
+        const dispatchResult = await dispatchTrackingEvent(req.trackingEvent, { metaParameterData });
         setTrackingResult(req.trackingEvent.idempotency_key, dispatchResult);
 
         console.log(
