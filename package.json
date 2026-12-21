@@ -7,7 +7,8 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "test": "node --test"
+    "test": "node --test",
+    "smoke:public": "node scripts/public-smoke.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.105.3",

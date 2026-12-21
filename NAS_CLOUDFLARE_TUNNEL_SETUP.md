@@ -120,3 +120,15 @@ curl -X POST "https://api.blastgroup.org/api/v1/ga4-inspector/reports" \
 2. Inspect error detail:
    - `docker compose logs --tail=100 api`
 3. Keep DB disabled (`ENABLE_DB=false`) unless you explicitly need request audit storage.
+
+## 11) If the public API returns Cloudflare 530 / 1033
+
+From a machine with Node.js 20+ and this repository, run the read-only public smoke check. It checks API health and the two browser-facing endpoints used by the mentorship page and public site. No credentials, checkout, analytics events, or customer data are involved.
+
+```bash
+npm run smoke:public
+```
+
+- **530 / 1033:** Cloudflare cannot find a healthy tunnel connector. Check **Networking > Tunnels** in Cloudflare and, on the authorized NAS, inspect the existing Compose stack with `docker compose ps api cloudflared` and `docker compose logs --tail=100 api cloudflared`. The connector waits for the API container's healthcheck before starting. Check which service is stopped or unhealthy before changing anything. Do not recreate the tunnel, rotate its token, or deploy another image merely because of this error. See [Cloudflare's tunnel troubleshooting guide](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/troubleshoot-tunnels/common-errors/).
+- **API health passes, but one browser endpoint fails:** troubleshoot that endpoint or its allowed origin separately. A 200 with no slots is a warning: confirm the calendar actually has availability. A 200 with no valid GA4 measurement ID is still a config failure for this browser flow; check the deployed public ID configuration, without exposing any API secret.
+- **After recovery:** rerun the smoke check, verify the schedule renders on `https://blastgroup.org/mentoria/`, and verify a consented test page view on the public hostname in the correct GA4 property. A passing smoke check is not proof of a purchase or GA4 receipt.
